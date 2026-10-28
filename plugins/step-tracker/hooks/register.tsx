@@ -17,6 +17,7 @@ const agents = atom({ plugin: 'step-tracker', key: 'agents' } as const, [])
 const phase = atom({ plugin: 'step-tracker', key: 'phase' } as const, 'idle')
 const endReason = atom({ plugin: 'step-tracker', key: 'endReason' } as const, null as EndReason | null)
 const pending = atom({ plugin: 'step-tracker', key: 'pending' } as const, [] as PendingTask[])
+const ask = atom({ plugin: 'step-tracker', key: 'ask' } as const, null as string | null)
 const isBandHidden = atom({ plugin: 'step-tracker', key: 'isBandHidden' } as const, false)
 const isPromptExpanded = atom({ plugin: 'step-tracker', key: 'isPromptExpanded' } as const, false)
 const viewIndex = atom({ plugin: 'step-tracker', key: 'viewIndex' } as const, null)
@@ -196,10 +197,61 @@ function yourTurnText(reason: EndReason | null, open: number): string {
   return open > 0 ? `your turn · ${why}, ${open} step${open === 1 ? '' : 's'} left open` : `your turn · ${why}`
 }
 
+/** How much of the answer's end the summary reads: what it asks of the person is nearly always there. */
+const ANSWER_TAIL = 4_000
+const ASK_MAX = 80
+const ASK_MODEL = 'haiku'
+const ASK_TIMEOUT_MS = 20_000
+
+const ASK_SYSTEM = [
+  'You read the final message an AI coding assistant sent the user at the end of its turn, and say in a few words',
+  'what it now wants the user to do: answer a question, pick an option, run a command, check something, approve a',
+  'change. Reply with that alone: one imperative phrase of at most 12 words, no quotes, no trailing period, in the',
+  'language the message is written in. If the message asks nothing of the user (it only reports finished work), reply NONE.',
+].join(' ')
+
+/** The summary as one short line, or null for NONE or nothing usable. */
+function cleanAsk(text: string): string | null {
+  const line = text.trim().split('\n')[0]?.trim().replace(/^["'`]+|["'`]+$/g, '').replace(/\.$/, '').trim() ?? ''
+  if (line === '' || /^none\b/i.test(line)) return null
+  return line.length > ASK_MAX ? `${line.slice(0, ASK_MAX - 1)}…` : line
+}
+
+/** The fallback when no summary comes: the answer's last question, if it ends with one. */
+function lastQuestion(answer: string): string | null {
+  const tail = answer.trim().split('\n').filter(l => l.trim() !== '').at(-1) ?? ''
+  const sentences = tail.replace(/[*_`]/g, '').match(/[^.!?。]*\?/g)
+  const question = sentences?.at(-1)?.trim()
+  return question ? cleanAsk(question.replace(/\?$/, '')) : null
+}
+
+/** Asks a small model what the answer wants of the person; kept only while that turn is still the last.
+ * Shown only while the phase is `yours`: a turn left waiting on background work asks nothing yet. */
+async function summarizeAsk($: EngineInterface, turnId: string, answer: string): Promise<void> {
+  let summary: string | null
+  try {
+    const reply = await $.model.complete({
+      model: ASK_MODEL,
+      system: ASK_SYSTEM,
+      prompt: answer.slice(-ANSWER_TAIL),
+      maxTokens: 60,
+      effort: 'low',
+      timeoutMs: ASK_TIMEOUT_MS,
+    })
+    summary = reply.isAnswered ? cleanAsk(reply.text) : lastQuestion(answer)
+  } catch {
+    summary = lastQuestion(answer)
+  }
+  if ((await read($, job))?.id !== turnId) return
+  await update($, ask, () => summary)
+  await refreshStatus($)
+}
+
 async function refreshStatus($: EngineInterface): Promise<void> {
   const list = await read($, steps)
   const acts = await read($, activity)
   const now = await read($, phase)
+  const wanted = now === 'yours' ? await read($, ask) : null
   const done = list.filter(s => s.status === 'completed').length
   const current = list.find(s => s.status === 'in_progress')
   const running = [...acts].reverse().find(a => !a.isDone)
@@ -214,6 +266,7 @@ async function refreshStatus($: EngineInterface): Promise<void> {
     parts.push(PHASE_LABEL[now])
   }
   if (isPersonsMove(now) && running) parts.push(PHASE_LABEL[now])
+  if (wanted) parts.push(`→ ${wanted}`)
 
   $.ui.status(parts.length > 0 ? `steps: ${parts.join(' · ')}` : undefined)
 }
@@ -246,6 +299,7 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
   const view = await read($, viewIndex)
   const reason = await read($, endReason)
   const tasks = await read($, pending)
+  const wanted = now === 'yours' ? await read($, ask) : null
 
   // The person's move: the frame turns from Claude's colour to a call for them.
   // Background work in flight is not: Claude's turn ended, its notification wakes him.
@@ -361,6 +415,12 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
         <Text bold>Now</Text>
         {isYours ? <Text bold color={frameColor}> {nowText}</Text> : <Text dimColor> {nowText}</Text>}
       </Box>
+
+      {wanted && (
+        <Text bold color={frameColor} wrap="wrap">
+          {'  '}→ {wanted}
+        </Text>
+      )}
 
       {runs.map(run => (
         <Text wrap="truncate-end" color="claude">
@@ -748,6 +808,7 @@ export const register: Register = on => {
     await update($, phase, () => 'working')
     await update($, endReason, () => null)
     await update($, pending, () => [])
+    await update($, ask, () => null)
     await refreshStatus($)
 
     return next(e)
@@ -783,6 +844,13 @@ export const register: Register = on => {
     await update($, endReason, () => e.reason)
     await update($, activity, list => list.map(a => (a.isDone ? a : { ...a, isDone: true })))
     await refreshStatus($)
+
+    // What the answer asks of the person, summarized off the turn's own dispatch
+    // so the end of the turn never waits on it. A newer turn drops a late summary.
+    if (e.reason === 'answer' && e.answer.trim() !== '') {
+      const { turnId, answer } = e
+      $.clock.after(0, () => void summarizeAsk($, turnId, answer))
+    }
 
     return next(e)
   })

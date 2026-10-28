@@ -67,6 +67,8 @@ declare module 'claude-code' {
       endReason: EndReason | null
       /** Background work still running when the last turn ended (from the Stop hook); empty while a turn runs. */
       pending: PendingTask[]
+      /** What the last answer asks of the person, in a few words (a small model's summary); null when nothing, or while a turn runs. */
+      ask: string | null
       isBandHidden: boolean
       /** Whether the header shows the whole prompt instead of its excerpt. */
       isPromptExpanded: boolean

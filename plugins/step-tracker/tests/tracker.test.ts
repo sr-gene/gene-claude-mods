@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, Mounted } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { ModelCompleteResult, On } from 'claude-code'
 
 import type { Activity, Job, Step } from '../types'
 
@@ -46,7 +46,7 @@ const callAny = ($: Engine, input: { tool: string } & Record<string, unknown>) =
  * a recorder of every state write so a test can read the step list back.
  */
 function world(on: On) {
-  mock.clock(on, { now: 1_000 })
+  const clock = mock.clock(on, { now: 1_000 })
   const status: Array<string | undefined> = []
   on('ui.status', (_$, e) => {
     status.push(e.text)
@@ -60,7 +60,9 @@ function world(on: On) {
     return next(e)
   })
   return {
+    clock,
     status,
+    ask: () => state.ask as string | null | undefined,
     steps: () => (state.steps ?? []) as Step[],
     activity: () => (state.activity ?? []) as Activity[],
     phase: () => state.phase as string | undefined,
@@ -318,6 +320,72 @@ test('a turn that ends with steps open says it is your turn, in the frame and th
   await $.turn.start({ text: 'done, go on', turnId: 'y2' })
   expect(w.phase()).toBe('working')
   expect(w.status.at(-1)).not.toContain('your turn')
+})
+
+const usage = () => ({ input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 })
+
+test('your turn carries a short summary of what Claude asks, from a small model off the turn', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  const asked: Array<{ model: string; prompt: string }> = []
+  on('model.complete', (_$, e) => {
+    asked.push({ model: e.model, prompt: String(e.prompt) })
+    return { value: { isAnswered: true, text: '"Run `gcloud auth login` and tell me."\n', usage: usage() } }
+  })
+
+  await $.turn.start({ text: 'deploy it', turnId: 'a1' })
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Build' }, { title: 'Deploy' }] })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 2, status: 'in_progress' })
+  const answer = 'Built it. The deploy needs your login: run `gcloud auth login`, then tell me when it is done.'
+  await $.turn.complete({ turnId: 'a1', answer, durationMs: 10, isAborted: false, reason: 'answer' })
+  expect(w.ask()).toBeNull()
+
+  await w.clock.settle()
+  expect(asked).toHaveLength(1)
+  expect(asked[0]?.model).toBe('haiku')
+  expect(asked[0]?.prompt).toContain('gcloud auth login')
+  expect(w.ask()).toBe('Run `gcloud auth login` and tell me')
+  expect(w.status.at(-1)).toBe('steps: 0/2 Deploy · your turn · → Run `gcloud auth login` and tell me')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: PLUGIN, surface, ...BAND, props: { ...BAND.props, isWorking: false } })
+    expect(await ui.find({ type: 'Text', text: /→ Run `gcloud auth login` and tell me/ })).toBeDefined()
+    await ui.unmount()
+  }
+
+  await $.turn.start({ text: 'done', turnId: 'a2' })
+  expect(w.ask()).toBeNull()
+  expect(w.status.at(-1)).not.toContain('→')
+})
+
+test('a summary that says NONE shows nothing, a late one is dropped, and a failed one falls back to the last question', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  const replies: ModelCompleteResult[] = [
+    { isAnswered: true, text: 'NONE', usage: usage() },
+    { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: usage() },
+  ]
+  on('model.complete', () => ({ value: replies.shift() as ModelCompleteResult }))
+
+  await $.turn.start({ text: 'fix it', turnId: 'n1' })
+  await $.turn.complete({ turnId: 'n1', answer: 'Fixed and tested.', durationMs: 10, isAborted: false, reason: 'answer' })
+  await w.clock.settle()
+  expect(w.ask()).toBeNull()
+
+  await $.turn.start({ text: 'next', turnId: 'n2' })
+  const answer = 'Two ways to go.\n\nShould I **keep the old API** or remove it? Your call.'
+  await $.turn.complete({ turnId: 'n2', answer, durationMs: 10, isAborted: false, reason: 'answer' })
+  await w.clock.settle()
+  expect(w.ask()).toBe('Should I keep the old API or remove it')
+
+  // A summary whose turn is no longer the last is not kept.
+  replies.push({ isAnswered: true, text: 'Pick one', usage: usage() })
+  await $.turn.start({ text: 'again', turnId: 'n3' })
+  await $.turn.complete({ turnId: 'n3', answer: 'Pick one?', durationMs: 10, isAborted: false, reason: 'answer' })
+  await $.turn.start({ text: 'newer', turnId: 'n4' })
+  await w.clock.settle()
+  expect(w.ask()).toBeNull()
 })
 
 test("an interrupted turn and an AskUserQuestion call are the person's move too", async ($, on) => {
