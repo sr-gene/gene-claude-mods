@@ -717,3 +717,87 @@ test('a turn that ends with background work still running is not your turn: the 
   await $.turn.complete({ turnId: 'bg-3', answer: '', durationMs: 10, isAborted: true, reason: 'aborted' })
   expect(w.phase()).toBe('yours')
 })
+
+test('starting a later step marks the step started before it completed', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  await $.turn.start({ text: 'do three things', turnId: 'c1' })
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'One' }, { title: 'Two' }, { title: 'Three' }] })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'in_progress' })
+  const ran = await callAny($, { tool: 'mcp__step-tracker__step', index: 2, status: 'in_progress' })
+  expect(w.steps().map(s => s.status)).toEqual(['completed', 'in_progress', 'pending'])
+  expect(String((ran as { result?: unknown }).result)).toContain('Marked completed, as a later step started: One')
+})
+
+test('a tool call while the plan has open steps and none in progress is refused until one is started', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('tool.call', { tool: /^mcp__demo__lookup$/ }, () => ({ result: 'found' }))
+  on('tool.call', { tool: /^ToolSearch$/ }, () => ({ result: 'loaded' }))
+
+  await $.turn.start({ text: 'look it up', turnId: 'g1' })
+  // No plan yet: nothing to guard.
+  expect((await callAny($, { tool: DEMO, query: 'a' })).deny).toBeUndefined()
+
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Look up' }, { title: 'Report' }] })
+  const refused = await callAny($, { tool: DEMO, query: 'b' })
+  expect(refused.deny).toContain('none is in progress')
+  expect(refused.deny).toContain('mcp__step-tracker__step')
+  expect(refused.deny).toContain('1. Look up; 2. Report')
+  // Loading a tool and a subagent's calls pass.
+  expect((await callAny($, { tool: 'ToolSearch', query: 'select:x' })).deny).toBeUndefined()
+  expect((await callAny($, { tool: DEMO, query: 'c', agentId: 'sub-1' })).deny).toBeUndefined()
+
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'in_progress' })
+  expect((await callAny($, { tool: DEMO, query: 'd' })).deny).toBeUndefined()
+
+  // Every step done: nothing to guard.
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 2, status: 'completed' })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'completed' })
+  expect((await callAny($, { tool: DEMO, query: 'e' })).deny).toBeUndefined()
+  expect(w.steps().every(s => s.status === 'completed')).toBe(true)
+})
+
+test('ending a turn with steps open sends Claude back once to close them; the held answer feeds the summary', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('classic.Stop', () => ({}))
+  const asked: string[] = []
+  on('model.complete', (_$, e) => {
+    asked.push(String(e.prompt))
+    return { value: { isAnswered: true, text: 'Check the build', usage: usage() } }
+  })
+
+  await $.turn.start({ text: 'build it', turnId: 's1' })
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Build' }, { title: 'Report' }] })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'in_progress' })
+
+  const first = await $.classic.Stop({ stop_hook_active: false, background_tasks: [], last_assistant_message: 'Built. Please check the build.' })
+  expect(first.block).toContain('<step-tracker-open-steps>')
+  expect(first.block).toContain('1. Build (in_progress); 2. Report (pending)')
+  expect(w.phase()).toBe('working')
+
+  // The re-prompt, should it arrive as a turn, keeps the job.
+  await $.turn.start({ text: String(first.block), turnId: 's1' })
+  expect(w.steps()).toHaveLength(2)
+
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'completed' })
+  // The second stop of the same job is let through, whatever stays open.
+  const second = await $.classic.Stop({ stop_hook_active: true, background_tasks: [] })
+  expect(second.block).toBeUndefined()
+  await $.turn.complete({ turnId: 's1', answer: 'Marked.', durationMs: 10, isAborted: false, reason: 'answer' })
+  expect(w.phase()).toBe('yours')
+  await w.clock.settle()
+  expect(asked[0]).toContain('Please check the build.')
+  expect(w.ask()).toBe('Check the build')
+
+  // Background work in flight, or every step done: no block.
+  await $.turn.start({ text: 'again', turnId: 's2' })
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Wait' }] })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'in_progress' })
+  const running = [{ id: 'bg1', type: 'shell', status: 'running', description: 'build' }]
+  expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: running })).block).toBeUndefined()
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'completed' })
+  expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: [] })).block).toBeUndefined()
+})

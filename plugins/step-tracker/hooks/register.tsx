@@ -18,6 +18,7 @@ const phase = atom({ plugin: 'step-tracker', key: 'phase' } as const, 'idle')
 const endReason = atom({ plugin: 'step-tracker', key: 'endReason' } as const, null as EndReason | null)
 const pending = atom({ plugin: 'step-tracker', key: 'pending' } as const, [] as PendingTask[])
 const ask = atom({ plugin: 'step-tracker', key: 'ask' } as const, null as string | null)
+const heldAnswer = atom({ plugin: 'step-tracker', key: 'heldAnswer' } as const, null as string | null)
 const isBandHidden = atom({ plugin: 'step-tracker', key: 'isBandHidden' } as const, false)
 const isPromptExpanded = atom({ plugin: 'step-tracker', key: 'isPromptExpanded' } as const, false)
 const viewIndex = atom({ plugin: 'step-tracker', key: 'viewIndex' } as const, null)
@@ -51,6 +52,37 @@ const STEP_MATCH = /^mcp__step-tracker__step$/
 
 /** Tools that wait on the person while they run: their call is the person's move. */
 const ASK_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
+
+/** Tools the "no step in progress" guard lets through: loading a step tool, or asking the person. */
+const UNGUARDED = new Set(['ToolSearch', ...ASK_TOOLS])
+
+/** The tool that updates a list, by where its steps came from. */
+function stepToolOf(list: Step[]): string {
+  const id = list[0]?.id ?? ''
+  return id.startsWith('plan-') ? STEP_TOOL : id.startsWith('todo-') ? 'TodoWrite' : 'TaskUpdate'
+}
+
+/** Why a main-loop tool call is refused while the plan has open steps and none in progress. */
+function noStepText(list: Step[]): string {
+  const open = list.map((s, i) => ({ s, n: i + 1 })).filter(({ s }) => s.status !== 'completed')
+  return [
+    `step-tracker: the plan has ${open.length} open step(s) and none is in progress, so the user cannot see what this call is for.`,
+    `Call ${stepToolOf(list)} to mark the step this call belongs to in_progress (and finished ones completed), then retry.`,
+    `If the plan no longer fits, record the new one first. Open steps: ${open.map(({ s, n }) => `${n}. ${s.title}`).join('; ')}`,
+  ].join(' ')
+}
+
+/** What the Stop check hands Claude when it ends a turn with steps still open. */
+const STOP_MARK = '<step-tracker-open-steps>'
+function openStepsText(list: Step[]): string {
+  const open = list.map((s, i) => ({ s, n: i + 1 })).filter(({ s }) => s.status !== 'completed')
+  return [
+    STOP_MARK,
+    `You are ending your turn with ${open.length} step(s) not marked completed: ${open.map(({ s, n }) => `${n}. ${s.title} (${s.status})`).join('; ')}.`,
+    `Call ${stepToolOf(list)} now to mark every finished step completed. Leave open only a step that waits on the user or was not done.`,
+    'Then end your turn with no further text: your answer above already stands.',
+  ].join(' ')
+}
 
 /** Tools whose calls are the step list itself, not activity worth listing. */
 const TASK_TOOLS = new Set(['TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TodoWrite', PLAN_TOOL, STEP_TOOL])
@@ -614,16 +646,22 @@ export const register: Register = on => {
     if (index > current.length) return { deny: `step: there are only ${current.length} step(s); call plan first.` }
     const title = typeof input.title === 'string' && input.title.trim() ? input.title.trim() : undefined
     const activeForm = typeof input.activeForm === 'string' && input.activeForm.trim() ? input.activeForm.trim() : undefined
+    // Starting a step finishes the ones started before it: Claude keeps one in progress
+    // at a time and often forgets to close the last before moving on.
+    const isStart = status === 'in_progress'
+    const closed = isStart ? current.filter((s, i) => i < index - 1 && s.status === 'in_progress').map(s => s.title) : []
     const list = await update($, steps, l =>
       l.map((s, i) =>
         i === index - 1
           ? { ...s, status: status as Step['status'], ...(title ? { title } : {}), ...(activeForm ? { activeForm } : {}) }
+          : isStart && i < index - 1 && s.status === 'in_progress' ? { ...s, status: 'completed' as const }
           : s,
       ),
     )
     await refreshStatus($)
 
-    return toolText(describeSteps(list))
+    const note = closed.length > 0 ? `\n(Marked completed, as a later step started: ${closed.join('; ')}.)` : ''
+    return toolText(`${describeSteps(list)}${note}`)
   })
 
   // Steps: Claude's own task tools are the source of truth.
@@ -712,6 +750,14 @@ export const register: Register = on => {
     const tool = String(e.tool)
     if (TASK_TOOLS.has(tool)) return next(e)
 
+    // The guard: a plan with open steps and none in progress means Claude is working
+    // on something the pane does not show. Main loop only; judged before the call runs.
+    if (!e.agentId && !UNGUARDED.has(tool)) {
+      const list = await read($, steps)
+      const hasOpen = list.some(s => s.status !== 'completed')
+      if (hasOpen && !list.some(s => s.status === 'in_progress')) return { deny: noStepText(list) }
+    }
+
     const startedAt = await $.clock.now()
     const id = e.tool_use_id ?? `${tool}-${startedAt}`
     const item: Activity = {
@@ -774,8 +820,9 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
-    // A subagent's or teammate's run is part of the current job, not a new one.
-    if (e.agentId) return next(e)
+    // A subagent's or teammate's run is part of the current job, not a new one;
+    // so is the Stop check's own re-prompt, should it arrive as a turn.
+    if (e.agentId || e.text.includes(STOP_MARK)) return next(e)
 
     // Every prompt is a new job: the previous one, if it recorded steps, goes to history.
     const now = await $.clock.now()
@@ -809,6 +856,7 @@ export const register: Register = on => {
     await update($, endReason, () => null)
     await update($, pending, () => [])
     await update($, ask, () => null)
+    await update($, heldAnswer, () => null)
     await refreshStatus($)
 
     return next(e)
@@ -823,6 +871,21 @@ export const register: Register = on => {
     if (e.agent_id) return next(e)
     const tasks = pendingOf(e.background_tasks)
     await update($, pending, () => tasks)
+
+    // The stop check: Claude ending a turn with steps never marked completed is sent
+    // back once per job to mark them (or leave open the ones that wait on the person).
+    // Not while background work will wake it, and never twice in a row.
+    const list = await read($, steps)
+    const isOpen = list.some(s => s.status !== 'completed')
+    if (tasks.length === 0 && isOpen && !e.stop_hook_active && (await read($, heldAnswer)) === null) {
+      await update($, heldAnswer, () => e.last_assistant_message ?? '')
+      await update($, phase, () => 'working')
+      await update($, endReason, () => null)
+      await refreshStatus($)
+      const ran = await next(e)
+      return ran.block !== undefined ? ran : { ...ran, block: openStepsText(list) }
+    }
+
     const reason = await read($, endReason)
     if (tasks.length > 0 && reason === 'answer') {
       await update($, phase, now => (now === 'yours' ? 'background' : now))
@@ -847,8 +910,11 @@ export const register: Register = on => {
 
     // What the answer asks of the person, summarized off the turn's own dispatch
     // so the end of the turn never waits on it. A newer turn drops a late summary.
-    if (e.reason === 'answer' && e.answer.trim() !== '') {
-      const { turnId, answer } = e
+    // After the Stop check, the answer that counts is the one it held, not the step bookkeeping after it.
+    const held = await read($, heldAnswer)
+    const answer = held ? `${held}\n\n${e.answer}`.trim() : e.answer
+    if (e.reason === 'answer' && answer.trim() !== '') {
+      const { turnId } = e
       $.clock.after(0, () => void summarizeAsk($, turnId, answer))
     }
 
