@@ -81,6 +81,8 @@ declare module 'claude-code' {
       ask: string | null
       /** The answer Claude gave when the Stop check sent it back to close open steps (once per job); null until then. */
       heldAnswer: string | null
+      /** Whether the next main-loop turn was started by a background job's notice: it continues the current job. */
+      isWake: boolean
       /** Background jobs launched this session, newest last (capped). */
       launches: Launch[]
       /** Each running shell job's last line of output, by task id, read while the panel waits on jobs. */

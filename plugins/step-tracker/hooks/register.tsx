@@ -19,6 +19,7 @@ const endReason = atom({ plugin: 'step-tracker', key: 'endReason' } as const, nu
 const pending = atom({ plugin: 'step-tracker', key: 'pending' } as const, [] as PendingTask[])
 const ask = atom({ plugin: 'step-tracker', key: 'ask' } as const, null as string | null)
 const heldAnswer = atom({ plugin: 'step-tracker', key: 'heldAnswer' } as const, null as string | null)
+const isWake = atom({ plugin: 'step-tracker', key: 'isWake' } as const, false)
 const launches = atom({ plugin: 'step-tracker', key: 'launches' } as const, [] as Launch[])
 const jobTails = atom({ plugin: 'step-tracker', key: 'jobTails' } as const, {} as Record<string, string>)
 const jobClock = atom({ plugin: 'step-tracker', key: 'jobClock' } as const, 0)
@@ -147,6 +148,14 @@ const PROMPT_REMINDER = [
   'checks). If it does, make your FIRST tool call mcp__step-tracker__plan with every step in order, then',
   'mark each step in_progress and completed with mcp__step-tracker__step as you go. A plain question or a',
   'single-step request needs no plan.',
+  '</step-tracker>',
+].join('\n')
+
+const WAKE_REMINDER = [
+  '<step-tracker>',
+  'This is a background job finishing, not a new request: the step list of the current job is kept. If the',
+  'job was a recorded step, mark that step completed with mcp__step-tracker__step (by its number) once you',
+  'have checked its result, then go on with any steps left. Do not call mcp__step-tracker__plan again.',
   '</step-tracker>',
 ].join('\n')
 
@@ -727,7 +736,15 @@ export const register: Register = on => {
 
   // The per-prompt trigger: a block the model reads beside the prompt as typed,
   // never shown to the person. Attached on the way down, before the turn starts.
-  on('prompt.submit', ($, e, next) => next({ ...e, context: [...(e.context ?? []), PROMPT_REMINDER] }))
+  // A background job's notice that starts a turn of its own continues the job that
+  // launched it: the turn it starts keeps the step list (`isWake`), and Claude reads
+  // a reminder to close the step the job belonged to instead of planning anew.
+  // A prompt delivered into a running turn starts none, and leaves the flag alone.
+  on('prompt.submit', async ($, e, next) => {
+    const isNotice = e.origin?.kind === 'task-notification'
+    if (e.turnId === undefined) await update($, isWake, () => isNotice)
+    return next({ ...e, context: [...(e.context ?? []), isNotice ? WAKE_REMINDER : PROMPT_REMINDER] })
+  })
 
   // The mod's own tools: work on every build, whether or not TaskCreate exists.
   on('tool.call', { tool: PLAN_MATCH }, async ($, e) => {
@@ -943,6 +960,20 @@ export const register: Register = on => {
     // A subagent's or teammate's run is part of the current job, not a new one;
     // so is the Stop check's own re-prompt, should it arrive as a turn.
     if (e.agentId || e.text.includes(STOP_MARK)) return next(e)
+
+    // A background job's notice: the same job goes on, its steps, activity and
+    // launches kept; only what belonged to the turn that ended is cleared.
+    if (await read($, isWake)) {
+      await update($, isWake, () => false)
+      await update($, phase, () => 'working')
+      await update($, endReason, () => null)
+      await update($, pending, () => [])
+      await update($, ask, () => null)
+      await update($, heldAnswer, () => null)
+      await update($, viewIndex, () => null)
+      await refreshStatus($)
+      return next(e)
+    }
 
     // Every prompt is a new job: the previous one, if it recorded steps, goes to history.
     const now = await $.clock.now()

@@ -878,3 +878,48 @@ test('while it waits on jobs, an orange box beside the steps shows each job with
     await ui.unmount()
   }
 })
+
+test("a background job's notice continues the job that launched it: the last step can be closed", async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('classic.Stop', () => ({}))
+  on('prompt.submit', (_$, e) => ({ text: e.text, context: e.context }))
+  on('tool.call', { tool: /^Bash$/ }, () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bgr9' } }))
+
+  await $.prompt.submit({ text: 'render it', wait: false, origin: { kind: 'composer' } })
+  await $.turn.start({ text: 'render it', turnId: 'w1' })
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Prepare' }, { title: 'Render' }] })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'in_progress' })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 2, status: 'in_progress' })
+  await callAny($, { tool: 'Bash', command: 'render', description: 'Render', run_in_background: true })
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: [{ id: 'bgr9', type: 'shell', status: 'running', description: 'Render' }] })
+  await $.turn.complete({ turnId: 'w1', answer: 'rendering', durationMs: 10, isAborted: false, reason: 'answer' })
+  expect(w.phase()).toBe('background')
+
+  // The render's notice starts a turn of its own: same job, same steps, a reminder to close the step.
+  const notice = await $.prompt.submit({ text: '<task-notification>done</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  expect(notice.context?.join('\n')).toContain('This is a background job finishing')
+  expect(notice.context?.join('\n')).not.toContain('make your FIRST tool call')
+  await $.turn.start({ text: '<task-notification>done</task-notification>', turnId: 'w2' })
+  expect(w.phase()).toBe('working')
+  expect(w.history()).toHaveLength(0)
+  expect(w.job()?.prompt).toBe('render it')
+  expect(w.steps().map(s => s.status)).toEqual(['completed', 'in_progress'])
+
+  const closed = await callAny($, { tool: 'mcp__step-tracker__step', index: 2, status: 'completed' })
+  expect(closed.deny).toBeUndefined()
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: [] })
+  await $.turn.complete({ turnId: 'w2', answer: 'Render finished.', durationMs: 10, isAborted: false, reason: 'answer' })
+  expect(w.phase()).toBe('yours')
+  expect(w.status.at(-1)).toBe('steps: 2/2 · your turn')
+
+  // A notice delivered into a running turn starts none and leaves the next prompt a new job.
+  await $.prompt.submit({ text: 'next thing', wait: false, origin: { kind: 'composer' } })
+  await $.turn.start({ text: 'next thing', turnId: 'w3' })
+  await $.prompt.submit({ text: '<task-notification>x</task-notification>', wait: false, turnId: 'w3', origin: { kind: 'task-notification' } })
+  await $.prompt.submit({ text: 'and another', wait: false, origin: { kind: 'composer' } })
+  await $.turn.start({ text: 'and another', turnId: 'w4' })
+  expect(w.job()?.prompt).toBe('and another')
+  expect(w.history().map(j => j.prompt)).toEqual(['render it'])
+})
