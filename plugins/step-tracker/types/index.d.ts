@@ -41,6 +41,16 @@ export type PendingTask = {
   description: string
 }
 
+/** A background job Claude launched (a Bash `run_in_background` command, a background subagent), as its launching call answered. */
+export type Launch = {
+  /** The background task id the Stop hook lists it under (a subagent's is its agent id). */
+  id: string
+  description: string
+  startedAt: number
+  /** The subagent's id, whose tool calls show its progress. */
+  agentId?: string
+}
+
 /** Why the last main-loop turn ended, for the "your turn" line. */
 export type EndReason = 'answer' | 'aborted' | 'refusal' | 'error'
 
@@ -71,6 +81,14 @@ declare module 'claude-code' {
       ask: string | null
       /** The answer Claude gave when the Stop check sent it back to close open steps (once per job); null until then. */
       heldAnswer: string | null
+      /** Background jobs launched this session, newest last (capped). */
+      launches: Launch[]
+      /** Each running shell job's last line of output, by task id, read while the panel waits on jobs. */
+      jobTails: Record<string, string>
+      /** The time the jobs box last ticked, for its elapsed times. */
+      jobClock: number
+      /** Where the session keeps background shell output (`<tmp>/claude/<cwd>/<session>/tasks`), from the Stop hook; null until then. */
+      taskRoot: string | null
       isBandHidden: boolean
       /** Whether the header shows the whole prompt instead of its excerpt. */
       isPromptExpanded: boolean

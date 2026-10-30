@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, Register, RenderSurface } from 'claude-code'
 
-import type { Activity, AgentRun, EndReason, Job, PendingTask, Phase, Step } from '../types'
+import type { Activity, AgentRun, EndReason, Job, Launch, PendingTask, Phase, Step } from '../types'
 
 const PANE = 'steps'
 const HISTORY_PANE = 'steps-history'
@@ -19,6 +19,10 @@ const endReason = atom({ plugin: 'step-tracker', key: 'endReason' } as const, nu
 const pending = atom({ plugin: 'step-tracker', key: 'pending' } as const, [] as PendingTask[])
 const ask = atom({ plugin: 'step-tracker', key: 'ask' } as const, null as string | null)
 const heldAnswer = atom({ plugin: 'step-tracker', key: 'heldAnswer' } as const, null as string | null)
+const launches = atom({ plugin: 'step-tracker', key: 'launches' } as const, [] as Launch[])
+const jobTails = atom({ plugin: 'step-tracker', key: 'jobTails' } as const, {} as Record<string, string>)
+const jobClock = atom({ plugin: 'step-tracker', key: 'jobClock' } as const, 0)
+const taskRoot = atom({ plugin: 'step-tracker', key: 'taskRoot' } as const, null as string | null)
 const isBandHidden = atom({ plugin: 'step-tracker', key: 'isBandHidden' } as const, false)
 const isPromptExpanded = atom({ plugin: 'step-tracker', key: 'isPromptExpanded' } as const, false)
 const viewIndex = atom({ plugin: 'step-tracker', key: 'viewIndex' } as const, null)
@@ -212,6 +216,71 @@ function backgroundText(tasks: PendingTask[]): string {
   return `waiting on background work · ${n} job${n === 1 ? '' : 's'} running, Claude continues when ${n === 1 ? 'it' : 'they'} finish${n === 1 ? 'es' : ''}`
 }
 
+// The jobs box: an orange box beside the steps while the panel waits on jobs.
+const JOBS_COLOR = '#ff8c00'
+const JOBS_TICK_MS = 2_000
+const KEEP_LAUNCHES = 20
+const TAIL_MAX = 80
+/** Below this body width the jobs box goes under the steps instead of beside them. */
+const SIDE_BY_SIDE_MIN = 90
+
+/** `<tmp>/claude/<cwd, every other character a dash>/<session>/tasks`: where Claude Code writes a background shell's output. */
+async function taskRootOf($: EngineInterface, cwd: string, sessionId: string): Promise<string | null> {
+  // Each name spelled out: the engine lists the variables a module reads from its literal calls.
+  const tmp =
+    (await $.env.get('CLAUDE_CODE_TMPDIR')) ?? (await $.env.get('TMPDIR')) ?? (await $.env.get('TEMP')) ?? (await $.env.get('TMP'))
+  if (!tmp) return null
+  return `${tmp.replace(/[\\/]+$/, '')}/claude/${cwd.replace(/[^A-Za-z0-9]/g, '-')}/${sessionId}/tasks`
+}
+
+/** The line a progress bar or log last wrote: after the last carriage return, colours stripped. */
+function lastLine(text: string): string {
+  const lines = text.split('\n').map(l => l.split('\r').filter(p => p.trim() !== '').at(-1) ?? '')
+  // eslint-disable-next-line no-control-regex
+  const line = (lines.filter(l => l.trim() !== '').at(-1) ?? '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').trim()
+  return line.length > TAIL_MAX ? `${line.slice(0, TAIL_MAX - 1)}…` : line
+}
+
+function elapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  return m < 60 ? `${m}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`
+}
+
+/** A background job a finished call launched: a Bash command's `backgroundTaskId`, a background Agent's `agentId`. */
+function launchOf(tool: string, input: Record<string, unknown>, result: unknown, startedAt: number): Launch | null {
+  const out = result && typeof result === 'object' ? (result as Record<string, unknown>) : {}
+  const text = (v: unknown) => (typeof v === 'string' ? v.trim().replace(/\s+/g, ' ').slice(0, 120) : '')
+  if ((tool === 'Bash' || tool === 'PowerShell') && typeof out.backgroundTaskId === 'string') {
+    return { id: out.backgroundTaskId, description: text(input.description) || text(input.command), startedAt }
+  }
+  if (tool === 'Agent' && out.status === 'async_launched' && typeof out.agentId === 'string') {
+    return { id: out.agentId, agentId: out.agentId, description: text(input.description), startedAt }
+  }
+  return null
+}
+
+/** One tick of the jobs box while the panel waits on jobs: the time, and each shell job's last output line. */
+async function tickJobs($: EngineInterface): Promise<void> {
+  if ((await read($, phase)) !== 'background') return
+  const now = await $.clock.now()
+  await update($, jobClock, () => now)
+  const root = await read($, taskRoot)
+  if (!root) return
+  const tails: Record<string, string> = {}
+  for (const t of await read($, pending)) {
+    if (t.type !== 'shell') continue
+    try {
+      const line = lastLine(await $.fs.read(`${root}/${t.id}.output`))
+      if (line) tails[t.id] = line
+    } catch {
+      // No file (yet), or over the read limit: the job shows its time alone.
+    }
+  }
+  await update($, jobTails, () => tails)
+}
+
 /** What the Stop hook lists as still running, in the mod's own shape. */
 function pendingOf(tasks: ReadonlyArray<{ id: string; type: string; status: string; description: string }> | undefined): PendingTask[] {
   return (tasks ?? [])
@@ -362,11 +431,17 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
   // (length or line breaks) or the row is wider than the body and gets truncated.
   const countText = shown.length > 0 ? `  ${done}/${shown.length} done` : ''
   const arrowsWidth = jobs.length > 0 ? ` ◀ ${pos}/${total} ▶`.length + 1 : 0
-  const rowWidth = title.length + countText.length + 4 + label.length + arrowsWidth + 2
-  const hasMore = label !== '' && (full !== label || rowWidth > columns)
+  // The jobs box: beside the steps while the panel waits on jobs, under them when narrow.
+  const hasJobs = isBackground && !isPrevious && tasks.length > 0
+  const isSideBySide = hasJobs && columns >= SIDE_BY_SIDE_MIN
+  const jobsWidth = isSideBySide ? Math.min(48, Math.floor(columns * 0.4)) : columns
+  const stepsColumns = isSideBySide ? columns - jobsWidth - 1 : columns
 
-  return (
-    <Box flexDirection="column" borderStyle="round" borderColor={frameColor} paddingX={1}>
+  const rowWidth = title.length + countText.length + 4 + label.length + arrowsWidth + 2
+  const hasMore = label !== '' && (full !== label || rowWidth > stepsColumns)
+
+  const stepsBox = (
+    <Box flexDirection="column" borderStyle="round" borderColor={frameColor} paddingX={1} flexGrow={1} flexShrink={1}>
       <Box justifyContent="space-between">
         <Box flexGrow={1} flexShrink={1}>
           <Text bold dimColor={isPrevious}>{title}</Text>
@@ -460,12 +535,6 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
         </Text>
       ))}
 
-      {isBackground && tasks.map(t => (
-        <Text key={t.id} wrap="truncate-end" color="claude">
-          {'  '}⏳ {t.type}{t.description ? `: ${t.description}` : ''}
-        </Text>
-      ))}
-
       {recent.length === 0 && (now === 'idle' || now === 'yours') && (
         <Text dimColor>{'  '}nothing running</Text>
       )}
@@ -477,6 +546,53 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
           {a.agentId ? ' (agent)' : ''}
         </Text>
       ))}
+    </Box>
+  )
+  if (!hasJobs) return stepsBox
+
+  // Each job: what it is, how long it has run, and its progress: a shell's last
+  // output line, or the subagent's latest tool call.
+  const launched = await read($, launches)
+  const tails = await read($, jobTails)
+  const clock = await read($, jobClock)
+  const jobsBox = (
+    <Box flexDirection="column" borderStyle="round" borderColor={JOBS_COLOR} paddingX={1} width={jobsWidth} flexShrink={0}>
+      <Box>
+        <Text bold color={JOBS_COLOR}>Background jobs</Text>
+        <Text dimColor>{`  ${tasks.length} running`}</Text>
+      </Box>
+      {tasks.map(t => {
+        const launch = launched.find(l => l.id === t.id || l.agentId === t.id)
+        const since = launch && clock > 0 ? ` · ${elapsed(clock - launch.startedAt)}` : ''
+        const agentId = launch?.agentId ?? (t.type === 'subagent' ? t.id : undefined)
+        const last = agentId ? [...acts].reverse().find(a => a.agentId === agentId) : undefined
+        const progress = tails[t.id] ?? (last ? `${last.isDone ? '·' : '▶'} ${shortTool(last.tool)}${last.detail ? ` ${last.detail}` : ''}` : '')
+        return (
+          <Box key={t.id} flexDirection="column">
+            <Box>
+              <Text wrap="truncate-end" color={JOBS_COLOR}>
+                ⏳ {t.type}{t.description || launch?.description ? `: ${t.description || launch?.description}` : ''}
+              </Text>
+              <Box flexShrink={0}>
+                <Text dimColor>{since}</Text>
+              </Box>
+            </Box>
+            <Text wrap="truncate-end" dimColor>{'   '}{progress || 'running…'}</Text>
+          </Box>
+        )
+      })}
+    </Box>
+  )
+
+  return isSideBySide ? (
+    <Box flexDirection="row" gap={1}>
+      {stepsBox}
+      {jobsBox}
+    </Box>
+  ) : (
+    <Box flexDirection="column">
+      {stepsBox}
+      {jobsBox}
     </Box>
   )
 }
@@ -553,6 +669,8 @@ export const register: Register = on => {
         required: ['index', 'status'],
       },
     })
+    // The jobs box's clock and output tails; a tick does nothing unless the panel waits on jobs.
+    $.clock.every(JOBS_TICK_MS, () => void tickJobs($))
     // The band is the default; a pane left open by an earlier load is closed here.
     await $.ui.close({ id: PANE })
     await $.ui.close({ id: HISTORY_PANE })
@@ -778,6 +896,8 @@ export const register: Register = on => {
     if (isAsk) await update($, phase, now => (now === 'waiting' ? 'working' : now))
 
     const isError = ran.deny !== undefined || ran.isError === true
+    const launch = isError ? null : launchOf(tool, e as unknown as Record<string, unknown>, ran.result, startedAt)
+    if (launch) await update($, launches, list => [...list.filter(l => l.id !== launch.id), launch].slice(-KEEP_LAUNCHES))
     await update($, activity, list =>
       list.map(a => (a.id === id ? { ...a, isDone: true, ...(isError ? { isError: true } : {}) } : a)),
     )
@@ -892,6 +1012,11 @@ export const register: Register = on => {
     } else {
       await update($, phase, now => (now === 'background' ? 'yours' : now))
     }
+    if (tasks.length > 0 && (await read($, taskRoot)) === null) {
+      const root = await taskRootOf($, e.cwd, e.session_id).catch(() => null)
+      await update($, taskRoot, () => root)
+    }
+    await tickJobs($)
     await refreshStatus($)
     return next(e)
   })
@@ -906,6 +1031,7 @@ export const register: Register = on => {
     await update($, phase, () => (e.reason === 'answer' && tasks.length > 0 ? 'background' : 'yours'))
     await update($, endReason, () => e.reason)
     await update($, activity, list => list.map(a => (a.isDone ? a : { ...a, isDone: true })))
+    await tickJobs($)
     await refreshStatus($)
 
     // What the answer asks of the person, summarized off the turn's own dispatch

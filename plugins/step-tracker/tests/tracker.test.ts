@@ -66,6 +66,7 @@ function world(on: On) {
     steps: () => (state.steps ?? []) as Step[],
     activity: () => (state.activity ?? []) as Activity[],
     phase: () => state.phase as string | undefined,
+    state,
     job: () => state.job as Job | null | undefined,
     history: () => (state.history ?? []) as Job[],
   }
@@ -800,4 +801,80 @@ test('ending a turn with steps open sends Claude back once to close them; the he
   expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: running })).block).toBeUndefined()
   await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'completed' })
   expect((await $.classic.Stop({ stop_hook_active: false, background_tasks: [] })).block).toBeUndefined()
+})
+
+test('while it waits on jobs, an orange box beside the steps shows each job with its time and progress', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('classic.Stop', () => ({}))
+  mock.env(on, { TEMP: 'C:/Temp/' })
+  const reads: string[] = []
+  on('fs.read', (_$, e) => {
+    reads.push(e.path)
+    return { value: 'loading\nframe 100/300\rframe 120/300 (40%)\r\n' }
+  })
+  on('tool.call', { tool: /^Bash$/ }, () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bgr1' } }))
+  on('tool.call', { tool: /^Agent$/ }, () => ({ result: { status: 'async_launched', agentId: 'ag1', description: 'review it', prompt: 'x', outputFile: 'o' } }))
+  on('tool.call', { tool: /^Read$/ }, () => ({ result: 'text' }))
+  on('agent.list', () => ({ value: [] }))
+
+  await $.turn.start({ text: 'render the clip', turnId: 'r1' })
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Render', activeForm: 'Rendering' }] })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'in_progress' })
+  await callAny($, { tool: 'Bash', command: 'blender -b clip.blend -a', description: 'Render the clip', run_in_background: true })
+  await callAny($, { tool: 'Agent', description: 'review it', prompt: 'x', run_in_background: true })
+  await callAny($, { tool: 'Read', file_path: 'notes.md', agentId: 'ag1' })
+  expect(w.state.launches).toEqual([
+    { id: 'bgr1', description: 'Render the clip', startedAt: 1_000 },
+    { id: 'ag1', agentId: 'ag1', description: 'review it', startedAt: 1_000 },
+  ])
+
+  await w.clock.set(5_000)
+  await $.classic.Stop({
+    stop_hook_active: false,
+    cwd: 'D:\\work\\my-app',
+    session_id: 'sess-1',
+    background_tasks: [
+      { id: 'bgr1', type: 'shell', status: 'running', description: 'Render the clip', command: 'blender' },
+      { id: 'ag1', type: 'subagent', status: 'running', description: 'review it', agent_type: 'Explore' },
+    ],
+  })
+  await $.turn.complete({ turnId: 'r1', answer: 'rendering', durationMs: 10, isAborted: false, reason: 'answer' })
+  expect(w.phase()).toBe('background')
+  // The engine hands the path on in the platform's own separators.
+  expect(reads.map(p => p.replace(/\\/g, '/'))).toContain('C:/Temp/claude/D--work-my-app/sess-1/tasks/bgr1.output')
+
+  for (const surface of SURFACES) {
+    const wide = { ...BAND.props, isWorking: false, bodyColumns: 120 }
+    const ui = await $.ui.mount({ plugin: PLUGIN, surface, ...BAND, props: wide })
+    expect(await ui.find({ type: 'Text', text: /Background jobs/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /2 running/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /⏳ shell: Render the clip/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /· 4s/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /frame 120\/300 \(40%\)/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /· Read notes\.md/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /▶ 1\. Render/ })).toBeDefined()
+    await ui.unmount()
+  }
+
+  // A tick moves the time on while it waits (the session's timer ticks the same
+  // way; it is armed in session.start, which this test does not run).
+  await w.clock.set(7_000)
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: [
+    { id: 'bgr1', type: 'shell', status: 'running', description: 'Render the clip' },
+  ] })
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: PLUGIN, surface, ...BAND, props: { ...BAND.props, isWorking: false } })
+    expect(await ui.find({ type: 'Text', text: /· 6s/ })).toBeDefined()
+    await ui.unmount()
+  }
+
+  // Woken by the job: a new turn, no box.
+  await $.turn.start({ text: '', turnId: 'r2' })
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: PLUGIN, surface, ...BAND })
+    expect(await ui.find({ type: 'Text', text: /Background jobs/ })).toBeUndefined()
+    await ui.unmount()
+  }
 })
