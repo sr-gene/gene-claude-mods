@@ -159,6 +159,15 @@ const WAKE_REMINDER = [
   '</step-tracker>',
 ].join('\n')
 
+const BUSY_REMINDER = [
+  '<step-tracker>',
+  "Background work of the current job is still running, so this prompt continues that job and its step list",
+  'is kept. If the request adds two or more actions, call mcp__step-tracker__plan with the whole list: every',
+  'existing step first, titles unchanged (their status is kept), then the new ones. Mark steps with',
+  'mcp__step-tracker__step as usual. A plain question needs no change to the list.',
+  '</step-tracker>',
+].join('\n')
+
 const TOOL_REMINDER_AT = 2
 const TOOL_REMINDER = [
   '<step-tracker>',
@@ -740,10 +749,14 @@ export const register: Register = on => {
   // launched it: the turn it starts keeps the step list (`isWake`), and Claude reads
   // a reminder to close the step the job belonged to instead of planning anew.
   // A prompt delivered into a running turn starts none, and leaves the flag alone.
+  // So does a prompt the person sends while the panel waits on jobs: the job is still
+  // under way, and the steps its jobs belong to must stay to be closed.
   on('prompt.submit', async ($, e, next) => {
     const isNotice = e.origin?.kind === 'task-notification'
-    if (e.turnId === undefined) await update($, isWake, () => isNotice)
-    return next({ ...e, context: [...(e.context ?? []), isNotice ? WAKE_REMINDER : PROMPT_REMINDER] })
+    const isBusy = !isNotice && (await read($, phase)) === 'background'
+    if (e.turnId === undefined) await update($, isWake, () => isNotice || isBusy)
+    const reminder = isNotice ? WAKE_REMINDER : isBusy ? BUSY_REMINDER : PROMPT_REMINDER
+    return next({ ...e, context: [...(e.context ?? []), reminder] })
   })
 
   // The mod's own tools: work on every build, whether or not TaskCreate exists.
@@ -762,6 +775,13 @@ export const register: Register = on => {
         status: 'pending',
         ...(typeof activeForm === 'string' && activeForm.trim() ? { activeForm: activeForm.trim() } : {}),
       })
+    }
+    // A plan recorded again (grown mid-job, or extended by a prompt sent while jobs
+    // run) keeps the status of every step it repeats by title.
+    const before = await read($, steps)
+    for (const step of list) {
+      const kept = before.find(s => s.title === step.title)
+      if (kept) step.status = kept.status
     }
     await update($, steps, () => list)
     await refreshStatus($)

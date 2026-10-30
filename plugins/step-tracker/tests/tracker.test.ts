@@ -923,3 +923,44 @@ test("a background job's notice continues the job that launched it: the last ste
   expect(w.job()?.prompt).toBe('and another')
   expect(w.history().map(j => j.prompt)).toEqual(['render it'])
 })
+
+test('a prompt sent while the panel waits on jobs continues the job; a re-recorded plan keeps its statuses', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('classic.Stop', () => ({}))
+  on('prompt.submit', (_$, e) => ({ text: e.text, context: e.context }))
+  on('tool.call', { tool: /^Bash$/ }, () => ({ result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bgr7' } }))
+  const running = [{ id: 'bgr7', type: 'shell', status: 'running', description: 'Render' }]
+
+  await $.prompt.submit({ text: 'render it', wait: false, origin: { kind: 'composer' } })
+  await $.turn.start({ text: 'render it', turnId: 'p1' })
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Prepare' }, { title: 'Render' }] })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'in_progress' })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 2, status: 'in_progress' })
+  await callAny($, { tool: 'Bash', command: 'render', description: 'Render', run_in_background: true })
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: running })
+  await $.turn.complete({ turnId: 'p1', answer: 'rendering', durationMs: 10, isAborted: false, reason: 'answer' })
+  expect(w.phase()).toBe('background')
+
+  // The person writes while the render runs: same job, and a reminder to keep the list.
+  const sent = await $.prompt.submit({ text: 'also write a summary', wait: false, origin: { kind: 'composer' } })
+  expect(sent.context?.join('\n')).toContain('this prompt continues that job')
+  await $.turn.start({ text: 'also write a summary', turnId: 'p2' })
+  expect(w.history()).toHaveLength(0)
+  expect(w.job()?.prompt).toBe('render it')
+
+  // Claude extends the plan: the steps it repeats keep their status.
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Prepare' }, { title: 'Render' }, { title: 'Summary' }] })
+  expect(w.steps().map(s => s.status)).toEqual(['completed', 'in_progress', 'pending'])
+  await $.classic.Stop({ stop_hook_active: false, background_tasks: running })
+  await $.turn.complete({ turnId: 'p2', answer: 'will do once it renders', durationMs: 10, isAborted: false, reason: 'answer' })
+  expect(w.phase()).toBe('background')
+
+  // The render's notice: still the same job, and Render can be closed.
+  await $.prompt.submit({ text: '<task-notification>done</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  await $.turn.start({ text: '<task-notification>done</task-notification>', turnId: 'p3' })
+  expect((await callAny($, { tool: 'mcp__step-tracker__step', index: 2, status: 'completed' })).deny).toBeUndefined()
+  expect(w.job()?.prompt).toBe('render it')
+  expect(w.history()).toHaveLength(0)
+})
