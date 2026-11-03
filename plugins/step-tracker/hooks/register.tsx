@@ -287,23 +287,84 @@ async function tickJobs($: EngineInterface): Promise<void> {
   const root = await read($, taskRoot)
   if (!root) return
   const tails: Record<string, string> = {}
+  const servers = new Set<string>()
   for (const t of await read($, pending)) {
     if (t.type !== 'shell') continue
     try {
-      const line = lastLine(await $.fs.read(`${root}/${t.id}.output`))
+      const out = await $.fs.read(`${root}/${t.id}.output`)
+      if (SERVER_OUTPUT.test(out.slice(0, SERVER_SCAN))) servers.add(t.id)
+      const line = lastLine(out)
       if (line) tails[t.id] = line
     } catch {
       // No file (yet), or over the read limit: the job shows its time alone.
     }
   }
   await update($, jobTails, () => tails)
+  // A shell that turned out to be a server (it printed its address) is not waited on.
+  if (servers.size > 0) {
+    const left = (await read($, pending)).filter(t => !servers.has(t.id))
+    await update($, pending, () => left)
+    if (left.length === 0) {
+      await update($, phase, now => (now === 'background' ? 'yours' : now))
+      await refreshStatus($)
+    }
+  }
 }
 
-/** What the Stop hook lists as still running, in the mod's own shape. */
-function pendingOf(tasks: ReadonlyArray<{ id: string; type: string; status: string; description: string }> | undefined): PendingTask[] {
+/** How much of a shell's output is searched for a server's "listening" line: servers print it early. */
+const SERVER_SCAN = 64 * 1024
+
+/** A shell command that serves or watches until it is stopped (a dev server, a file watcher): it never finishes, so it
+ * never wakes Claude with a result, and is not work the panel waits on. Matched on the command line and the description. */
+const SERVER_COMMAND = new RegExp(
+  [
+    String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview|watch)\b`,
+    String.raw`\b(next|nuxt|astro|remix|vite|ng|vue-cli-service|react-scripts|expo|wrangler)\s+(dev|start|serve|preview)\b`,
+    String.raw`(^|[\s;&|])npx\s+(vite|serve|http-server|live-server|nodemon|browser-sync)\b`,
+    String.raw`(^|[\s;&|/\\])(vite|nodemon|http-server|live-server|serve|webpack-dev-server|browser-sync)(\s|$)`,
+    String.raw`\b(uvicorn|gunicorn|hypercorn|daphne|flask\s+run|streamlit\s+run|jupyter\s+(lab|notebook)|http\.server|runserver)\b`,
+    String.raw`\b(rails\s+s(erver)?|php\s+-S|hugo\s+server|jekyll\s+serve|mkdocs\s+serve|docker[\s-]compose\s+up(?![^;&|]*\s-d\b))`,
+    String.raw`\b(cargo\s+watch|dotnet\s+watch|tsc\b[^;&|]*\s(-w|--watch)\b)`,
+    String.raw`(^|\s)--watch(\s|$)`,
+    String.raw`\b(dev|web|api|local|http|static)\s+server\b`,
+  ].join('|'),
+  'i',
+)
+
+/** What a server writes once it is up: a "listening"/"ready" line or a local address with a port. */
+const SERVER_OUTPUT =
+  /\b(listening (on|at)|server (is )?(running|started|listening)|ready (in|on|at)|running on https?:|serving (http|at|on))|\blocal:\s+https?:\/\/|https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):\d+/i
+
+function isServer(t: { command?: string; description?: string }): boolean {
+  return SERVER_COMMAND.test(t.command ?? '') || SERVER_COMMAND.test(t.description ?? '')
+}
+
+/** What the Stop hook lists as still running, in the mod's own shape. Watchers and servers are left out. */
+function pendingOf(
+  tasks: ReadonlyArray<{ id: string; type: string; status: string; description: string; command?: string }> | undefined,
+): PendingTask[] {
   return (tasks ?? [])
     .filter(t => IN_FLIGHT.has(String(t.status)) && !WATCHERS.has(String(t.type)))
+    .filter(t => !(t.type === 'shell' && isServer(t)))
     .map(t => ({ id: String(t.id), type: String(t.type), description: String(t.description ?? '').slice(0, 120) }))
+}
+
+/** Leaves out the shells whose output so far shows a server that is up (its command did not give it away). */
+async function withoutServers($: EngineInterface, tasks: PendingTask[]): Promise<PendingTask[]> {
+  const root = await read($, taskRoot)
+  if (!root || !tasks.some(t => t.type === 'shell')) return tasks
+  const kept: PendingTask[] = []
+  for (const t of tasks) {
+    if (t.type === 'shell') {
+      try {
+        if (SERVER_OUTPUT.test((await $.fs.read(`${root}/${t.id}.output`)).slice(0, SERVER_SCAN))) continue
+      } catch {
+        // No output to judge by: kept.
+      }
+    }
+    kept.push(t)
+  }
+  return kept
 }
 
 /** The "Now" line once the turn has ended: why it ended, and whether steps were left open. */
@@ -1040,7 +1101,12 @@ export const register: Register = on => {
   // wrote, so the phase is the same whichever lands last.
   on('classic.Stop', async ($, e, next) => {
     if (e.agent_id) return next(e)
-    const tasks = pendingOf(e.background_tasks)
+    let tasks = pendingOf(e.background_tasks)
+    if (tasks.length > 0 && (await read($, taskRoot)) === null) {
+      const root = await taskRootOf($, e.cwd, e.session_id).catch(() => null)
+      await update($, taskRoot, () => root)
+    }
+    tasks = await withoutServers($, tasks)
     await update($, pending, () => tasks)
 
     // The stop check: Claude ending a turn with steps never marked completed is sent
@@ -1062,10 +1128,6 @@ export const register: Register = on => {
       await update($, phase, now => (now === 'yours' ? 'background' : now))
     } else {
       await update($, phase, now => (now === 'background' ? 'yours' : now))
-    }
-    if (tasks.length > 0 && (await read($, taskRoot)) === null) {
-      const root = await taskRootOf($, e.cwd, e.session_id).catch(() => null)
-      await update($, taskRoot, () => root)
     }
     await tickJobs($)
     await refreshStatus($)

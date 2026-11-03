@@ -879,6 +879,42 @@ test('while it waits on jobs, an orange box beside the steps shows each job with
   }
 })
 
+test('a server left running in the background is not a job: the turn is yours', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('classic.Stop', () => ({}))
+  mock.env(on, { TEMP: 'C:/Temp' })
+  on('fs.read', (_$, e) =>
+    e.path.includes('srv2') ? { value: 'Starting...\nApp listening on http://localhost:8080\n' } : { value: 'frame 3/10' },
+  )
+  const stop = (tasks: Array<Record<string, string>>) =>
+    $.classic.Stop({ stop_hook_active: false, cwd: 'D:\\app', session_id: 's', background_tasks: tasks as never })
+  const done = (turnId: string) => $.turn.complete({ turnId, answer: 'up', durationMs: 1, isAborted: false, reason: 'answer' })
+
+  // Known by its command.
+  await $.turn.start({ text: 'run the app', turnId: 'v1' })
+  await stop([{ id: 'srv1', type: 'shell', status: 'running', description: 'Start dev server', command: 'npm run dev' }])
+  await done('v1')
+  expect(w.phase()).toBe('yours')
+
+  // Known by what it printed.
+  await $.turn.start({ text: 'run the api', turnId: 'v2' })
+  await stop([{ id: 'srv2', type: 'shell', status: 'running', description: 'Run it', command: 'node app.js' }])
+  await done('v2')
+  expect(w.phase()).toBe('yours')
+
+  // A real job beside a server is still waited on, and the box lists only the job.
+  await $.turn.start({ text: 'render with the server up', turnId: 'v3' })
+  await stop([
+    { id: 'srv1', type: 'shell', status: 'running', description: 'Start dev server', command: 'npm run dev' },
+    { id: 'job1', type: 'shell', status: 'running', description: 'Render', command: 'blender -b x.blend -a' },
+  ])
+  await done('v3')
+  expect(w.phase()).toBe('background')
+  expect(w.state.pending).toEqual([{ id: 'job1', type: 'shell', description: 'Render' }])
+})
+
 test("a background job's notice continues the job that launched it: the last step can be closed", async ($, on) => {
   const w = world(on)
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
