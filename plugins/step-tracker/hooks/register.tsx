@@ -318,7 +318,9 @@ const SERVER_SCAN = 64 * 1024
  * never wakes Claude with a result, and is not work the panel waits on. Matched on the command line and the description. */
 const SERVER_COMMAND = new RegExp(
   [
-    String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview|watch)\b`,
+    String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview|watch|studio|storybook)\b`,
+    String.raw`\b(remotion|prisma|drizzle-kit)\s+studio\b|\bstorybook\s+dev\b|\bstart-storybook\b`,
+    String.raw`(^|\s)--port[=\s]\d+`,
     String.raw`\b(next|nuxt|astro|remix|vite|ng|vue-cli-service|react-scripts|expo|wrangler)\s+(dev|start|serve|preview)\b`,
     String.raw`(^|[\s;&|])npx\s+(vite|serve|http-server|live-server|nodemon|browser-sync)\b`,
     String.raw`(^|[\s;&|/\\])(vite|nodemon|http-server|live-server|serve|webpack-dev-server|browser-sync)(\s|$)`,
@@ -335,8 +337,15 @@ const SERVER_COMMAND = new RegExp(
 const SERVER_OUTPUT =
   /\b(listening (on|at)|server (is )?(running|started|listening)|ready (in|on|at)|running on https?:|serving (http|at|on))|\blocal:\s+https?:\/\/|https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):\d+/i
 
+/** A description that says a server or studio is being started ("Start the Remotion studio", "Restart the API server"). */
+const SERVER_DESCRIPTION = /\b(start|starts|starting|restart|restarts|restarting|run|runs|running|launch|launches|launching|boot|serve|serves|serving)\b.*\b(studio|server|dev server)\b/i
+
 function isServer(t: { command?: string; description?: string }): boolean {
-  return SERVER_COMMAND.test(t.command ?? '') || SERVER_COMMAND.test(t.description ?? '')
+  return (
+    SERVER_COMMAND.test(t.command ?? '') ||
+    SERVER_COMMAND.test(t.description ?? '') ||
+    SERVER_DESCRIPTION.test(t.description ?? '')
+  )
 }
 
 /** What the Stop hook lists as still running, in the mod's own shape. Watchers and servers are left out. */

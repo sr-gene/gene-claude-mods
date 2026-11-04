@@ -898,6 +898,16 @@ test('a server left running in the background is not a job: the turn is yours', 
   await done('v1')
   expect(w.phase()).toBe('yours')
 
+  // A studio whose output goes to a log file, known by its command or its description.
+  await $.turn.start({ text: 'open the studio', turnId: 'v1b' })
+  await stop([
+    { id: 'st1', type: 'shell', status: 'running', description: 'Start the Remotion studio', command: 'npm run studio' },
+    { id: 'st2', type: 'shell', status: 'running', description: 'Start the test studio on port 3001', command: 'npm run studio -- --port=3001 --no-open > /d/work/studio3001.log 2>&1' },
+    { id: 'st3', type: 'shell', status: 'running', description: "Restart Gene's studio on port 3000", command: 'node tools/up.mjs > studio.log 2>&1' },
+  ])
+  await done('v1b')
+  expect(w.phase()).toBe('yours')
+
   // Known by what it printed.
   await $.turn.start({ text: 'run the api', turnId: 'v2' })
   await stop([{ id: 'srv2', type: 'shell', status: 'running', description: 'Run it', command: 'node app.js' }])
