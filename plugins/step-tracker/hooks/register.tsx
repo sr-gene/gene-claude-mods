@@ -18,6 +18,7 @@ const phase = atom({ plugin: 'step-tracker', key: 'phase' } as const, 'idle')
 const endReason = atom({ plugin: 'step-tracker', key: 'endReason' } as const, null as EndReason | null)
 const pending = atom({ plugin: 'step-tracker', key: 'pending' } as const, [] as PendingTask[])
 const ask = atom({ plugin: 'step-tracker', key: 'ask' } as const, null as string | null)
+const askWhy = atom({ plugin: 'step-tracker', key: 'askWhy' } as const, null as string | null)
 const heldAnswer = atom({ plugin: 'step-tracker', key: 'heldAnswer' } as const, null as string | null)
 const isWake = atom({ plugin: 'step-tracker', key: 'isWake' } as const, false)
 const launches = atom({ plugin: 'step-tracker', key: 'launches' } as const, [] as Launch[])
@@ -388,51 +389,113 @@ function yourTurnText(reason: EndReason | null, open: number): string {
 
 /** How much of the answer's end the summary reads: what it asks of the person is nearly always there. */
 const ANSWER_TAIL = 4_000
-const ASK_MAX = 80
+const ASK_MAX = 100
+const WHY_MAX = 160
 const ASK_MODEL = 'haiku'
 const ASK_TIMEOUT_MS = 20_000
 
 const ASK_SYSTEM = [
-  'You read the final message an AI coding assistant sent the user at the end of its turn, and say in a few words',
-  'what it now wants the user to do: answer a question, pick an option, run a command, check something, approve a',
-  'change. Reply with that alone: one imperative phrase of at most 12 words, no quotes, no trailing period, in the',
-  'language the message is written in. If the message asks nothing of the user (it only reports finished work), reply NONE.',
+  'You read the final message an AI coding assistant sent the user at the end of its turn, and say what it now needs',
+  'from the user and why. Reply with exactly two lines, in the language the message is written in, no quotes:',
+  '\nDO: one imperative phrase of at most 15 words naming the exact decision or action: the options to pick between,',
+  'the command to run, the thing to check or approve. Never a vague phrase such as "answer the question" or "decide".',
+  '\nWHY: one clause of at most 20 words saying why it is needed: what is blocked until then, or what goes wrong otherwise.',
+  '\nIf the message asks nothing of the user (it only reports finished work), reply NONE alone.',
 ].join(' ')
 
+/** What the person is asked to do, and why. */
+type Ask = { what: string; why: string | null }
+
+function clip(text: string, max: number): string {
+  const line = text.trim().replace(/\s+/g, ' ')
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line
+}
+
 /** The summary as one short line, or null for NONE or nothing usable. */
-function cleanAsk(text: string): string | null {
+function cleanAsk(text: string, max = ASK_MAX): string | null {
   const line = text.trim().split('\n')[0]?.trim().replace(/^["'`]+|["'`]+$/g, '').replace(/\.$/, '').trim() ?? ''
   if (line === '' || /^none\b/i.test(line)) return null
-  return line.length > ASK_MAX ? `${line.slice(0, ASK_MAX - 1)}…` : line
+  return clip(line, max)
+}
+
+/** The model's reply read as its DO and WHY lines; a reply without the labels is all "what". */
+function parseAsk(text: string): Ask | null {
+  const lines = text.split('\n').map(l => l.trim()).filter(l => l !== '')
+  const whyLine = lines.find(l => /^why\s*:/i.test(l))
+  const doLine = lines.find(l => /^do\s*:/i.test(l)) ?? lines.find(l => l !== whyLine)
+  const what = cleanAsk((doLine ?? '').replace(/^do\s*:/i, ''))
+  if (!what) return null
+  return { what, why: whyLine ? cleanAsk(whyLine.replace(/^why\s*:/i, ''), WHY_MAX) : null }
+}
+
+/** What a tool that waits on the person asks: the question itself and its choices, or the plan to approve. */
+function askOfTool(tool: string, input: Record<string, unknown>): Ask | null {
+  if (tool === 'ExitPlanMode') {
+    return { what: "Approve or reject Claude's plan", why: 'Claude changes nothing until you approve it' }
+  }
+  const questions = Array.isArray(input.questions) ? (input.questions as Array<Record<string, unknown>>) : []
+  const first = questions[0]
+  if (!first || typeof first.question !== 'string' || first.question.trim() === '') return null
+  const more = questions.length > 1 ? ` (+${questions.length - 1} more)` : ''
+  const labels = (Array.isArray(first.options) ? (first.options as Array<Record<string, unknown>>) : [])
+    .map(o => (typeof o.label === 'string' ? o.label.trim() : ''))
+    .filter(l => l !== '')
+  return {
+    what: `Answer: ${clip(first.question, ASK_MAX)}${more}`,
+    why: clip(
+      labels.length > 0 ? `Claude is paused until you pick: ${labels.join(' / ')}` : 'Claude is paused until you answer',
+      WHY_MAX,
+    ),
+  }
+}
+
+/** What to do after a turn that ended without an answer, where no summary can say it. */
+function askOfEnd(reason: EndReason | null, open: number): Ask | null {
+  const left = open > 0 ? ` with ${open} step${open === 1 ? '' : 's'} unfinished` : ''
+  if (reason === 'aborted') return { what: 'Send a prompt to continue or redirect', why: `the turn was interrupted${left}` }
+  if (reason === 'error') return { what: 'Send "continue" to retry, or say what to change', why: `the turn stopped on an error${left}` }
+  if (reason === 'refusal') return { what: 'Rephrase or change the request', why: `Claude declined to go on${left}` }
+  return null
 }
 
 /** The fallback when no summary comes: the answer's last question, if it ends with one. */
-function lastQuestion(answer: string): string | null {
+function lastQuestion(answer: string): Ask | null {
   const tail = answer.trim().split('\n').filter(l => l.trim() !== '').at(-1) ?? ''
   const sentences = tail.replace(/[*_`]/g, '').match(/[^.!?。]*\?/g)
   const question = sentences?.at(-1)?.trim()
-  return question ? cleanAsk(question.replace(/\?$/, '')) : null
+  const what = question ? cleanAsk(question.replace(/\?$/, '')) : null
+  return what ? { what, why: null } : null
 }
 
 /** Asks a small model what the answer wants of the person; kept only while that turn is still the last.
  * Shown only while the phase is `yours`: a turn left waiting on background work asks nothing yet. */
 async function summarizeAsk($: EngineInterface, turnId: string, answer: string): Promise<void> {
-  let summary: string | null
+  let summary: Ask | null
   try {
     const reply = await $.model.complete({
       model: ASK_MODEL,
       system: ASK_SYSTEM,
       prompt: answer.slice(-ANSWER_TAIL),
-      maxTokens: 60,
+      maxTokens: 120,
       effort: 'low',
       timeoutMs: ASK_TIMEOUT_MS,
     })
-    summary = reply.isAnswered ? cleanAsk(reply.text) : lastQuestion(answer)
+    summary = reply.isAnswered ? parseAsk(reply.text) : lastQuestion(answer)
   } catch {
     summary = lastQuestion(answer)
   }
   if ((await read($, job))?.id !== turnId) return
-  await update($, ask, () => summary)
+  // A yellow frame must never be left unexplained: steps still open after an answer that asked nothing clear.
+  const open = (await read($, steps)).filter(s => s.status !== 'completed').length
+  if (!summary && open > 0) {
+    summary = {
+      what: "Read Claude's reply, then say how to go on",
+      why: `${open} step${open === 1 ? ' is' : 's are'} still open and the reply asked nothing specific`,
+    }
+  }
+  const found = summary
+  await update($, ask, () => found?.what ?? null)
+  await update($, askWhy, () => found?.why ?? null)
   await refreshStatus($)
 }
 
@@ -440,7 +503,7 @@ async function refreshStatus($: EngineInterface): Promise<void> {
   const list = await read($, steps)
   const acts = await read($, activity)
   const now = await read($, phase)
-  const wanted = now === 'yours' ? await read($, ask) : null
+  const wanted = isPersonsMove(now) ? await read($, ask) : null
   const done = list.filter(s => s.status === 'completed').length
   const current = list.find(s => s.status === 'in_progress')
   const running = [...acts].reverse().find(a => !a.isDone)
@@ -488,13 +551,20 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
   const view = await read($, viewIndex)
   const reason = await read($, endReason)
   const tasks = await read($, pending)
-  const wanted = now === 'yours' ? await read($, ask) : null
+  const stored = await read($, ask)
+  const storedWhy = await read($, askWhy)
 
   // The person's move: the frame turns from Claude's colour to a call for them.
   // Background work in flight is not: Claude's turn ended, its notification wakes him.
   const isYours = isPersonsMove(now)
   const isBackground = now === 'background'
   const open = list.filter(s => s.status !== 'completed').length
+  // What they are asked to do and why: the question being put, the answer's summary, or how the turn ended.
+  const asked: Ask | null = !isYours ? null
+    : stored ? { what: stored, why: storedWhy }
+    : now === 'yours' ? askOfEnd(reason, open)
+    : null
+  const wanted = asked?.what ?? null
   const frameColor = !isYours ? 'claude' : now === 'yours' && open === 0 ? 'success' : 'warning'
   const nowText = now === 'yours' ? yourTurnText(reason, open) : isBackground ? backgroundText(tasks) : PHASE_LABEL[now]
 
@@ -583,7 +653,7 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
           </Text>
           {!isPrevious && step.status === 'in_progress' && isYours && (
             <Text color="warning" wrap="truncate-end">
-              {'     '}waiting for you
+              {'     '}waiting for you{wanted ? `: ${wanted}` : ''}
             </Text>
           )}
           {!isPrevious && step.status === 'in_progress' && isBackground && (
@@ -614,6 +684,11 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
       {wanted && (
         <Text bold color={frameColor} wrap="wrap">
           {'  '}→ {wanted}
+        </Text>
+      )}
+      {asked?.why && (
+        <Text color={frameColor} wrap="wrap">
+          {'    '}why: {asked.why}
         </Text>
       )}
 
@@ -996,11 +1071,21 @@ export const register: Register = on => {
     await update($, activity, list => [...list, item].slice(-KEEP_ACTIVITY))
     if (e.agentId) await noteAgent($, e.agentId)
     const isAsk = !e.agentId && ASK_TOOLS.has(tool)
-    if (isAsk) await update($, phase, () => 'waiting')
+    if (isAsk) {
+      const asked = askOfTool(tool, e as unknown as Record<string, unknown>)
+      await update($, ask, () => asked?.what ?? null)
+      await update($, askWhy, () => asked?.why ?? null)
+      await update($, phase, () => 'waiting')
+    }
     await refreshStatus($)
 
     const ran = await next(e)
-    if (isAsk) await update($, phase, now => (now === 'waiting' ? 'working' : now))
+    if (isAsk) {
+      await update($, phase, now => (now === 'waiting' ? 'working' : now))
+      await update($, ask, () => null)
+    await update($, askWhy, () => null)
+      await update($, askWhy, () => null)
+    }
 
     const isError = ran.deny !== undefined || ran.isError === true
     const launch = isError ? null : launchOf(tool, e as unknown as Record<string, unknown>, ran.result, startedAt)
@@ -1059,6 +1144,7 @@ export const register: Register = on => {
       await update($, endReason, () => null)
       await update($, pending, () => [])
       await update($, ask, () => null)
+    await update($, askWhy, () => null)
       await update($, heldAnswer, () => null)
       await update($, viewIndex, () => null)
       await refreshStatus($)
@@ -1097,6 +1183,7 @@ export const register: Register = on => {
     await update($, endReason, () => null)
     await update($, pending, () => [])
     await update($, ask, () => null)
+    await update($, askWhy, () => null)
     await update($, heldAnswer, () => null)
     await refreshStatus($)
 

@@ -63,6 +63,7 @@ function world(on: On) {
     clock,
     status,
     ask: () => state.ask as string | null | undefined,
+    askWhy: () => state.askWhy as string | null | undefined,
     steps: () => (state.steps ?? []) as Step[],
     activity: () => (state.activity ?? []) as Activity[],
     phase: () => state.phase as string | undefined,
@@ -389,6 +390,74 @@ test('a summary that says NONE shows nothing, a late one is dropped, and a faile
   expect(w.ask()).toBeNull()
 })
 
+test('your turn says what to do and why, and an answer that asks nothing with steps open still says what is left', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  const replies: ModelCompleteResult[] = [
+    { isAnswered: true, text: 'DO: Pick Postgres or SQLite for the store.\nWHY: The schema step cannot start until the database is chosen.', usage: usage() },
+    { isAnswered: true, text: 'NONE', usage: usage() },
+  ]
+  on('model.complete', () => ({ value: replies.shift() as ModelCompleteResult }))
+
+  await $.turn.start({ text: 'build the store', turnId: 'w1' })
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Choose database' }, { title: 'Write schema' }] })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'in_progress' })
+  await $.turn.complete({ turnId: 'w1', answer: 'Postgres or SQLite?', durationMs: 10, isAborted: false, reason: 'answer' })
+  await w.clock.settle()
+  expect(w.ask()).toBe('Pick Postgres or SQLite for the store')
+  expect(w.askWhy()).toBe('The schema step cannot start until the database is chosen')
+  expect(w.status.at(-1)).toBe('steps: 0/2 Choose database · your turn · → Pick Postgres or SQLite for the store')
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: PLUGIN, surface, ...BAND, props: { ...BAND.props, isWorking: false } })
+    expect(await ui.find({ type: 'Text', text: /→ Pick Postgres or SQLite for the store/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /why: The schema step cannot start/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /waiting for you: Pick Postgres or SQLite/ })).toBeDefined()
+    await ui.unmount()
+  }
+
+  await $.turn.start({ text: 'go on', turnId: 'w2' })
+  expect(w.askWhy()).toBeNull()
+  await callAny($, { tool: 'mcp__step-tracker__plan', steps: [{ title: 'Write schema' }, { title: 'Migrate' }] })
+  await callAny($, { tool: 'mcp__step-tracker__step', index: 1, status: 'in_progress' })
+  await $.turn.complete({ turnId: 'w2', answer: 'Schema written.', durationMs: 10, isAborted: false, reason: 'answer' })
+  await w.clock.settle()
+  expect(w.ask()).toBe("Read Claude's reply, then say how to go on")
+  expect(w.askWhy()).toBe('2 steps are still open and the reply asked nothing specific')
+})
+
+test('a question Claude puts through AskUserQuestion is shown with its choices while it waits', async ($, on) => {
+  const w = world(on)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  let during: { ask?: string | null; why?: string | null; status?: string } = {}
+  on('tool.call', { tool: /^AskUserQuestion$/ }, () => {
+    during = { ask: w.ask(), why: w.askWhy(), status: w.status.at(-1) }
+    return { result: 'Postgres' }
+  })
+  on('tool.call', { tool: /^ExitPlanMode$/ }, () => {
+    during = { ask: w.ask(), why: w.askWhy() }
+    return { result: 'approved' }
+  })
+
+  await $.turn.start({ text: 'ask me', turnId: 'k1' })
+  await callAny($, {
+    tool: 'AskUserQuestion',
+    questions: [
+      { question: 'Which database should the store use?', header: 'Database', options: [{ label: 'Postgres' }, { label: 'SQLite' }] },
+      { question: 'Add migrations?', header: 'Migrations', options: [{ label: 'Yes' }, { label: 'No' }] },
+    ],
+  })
+  expect(during.ask).toBe('Answer: Which database should the store use? (+1 more)')
+  expect(during.why).toBe('Claude is paused until you pick: Postgres / SQLite')
+  expect(during.status).toContain('→ Answer: Which database should the store use?')
+  expect(w.ask()).toBeNull()
+  expect(w.askWhy()).toBeNull()
+
+  await callAny($, { tool: 'ExitPlanMode', plan: 'do it' })
+  expect(during.ask).toBe("Approve or reject Claude's plan")
+  expect(during.why).toBe('Claude changes nothing until you approve it')
+})
+
 test("an interrupted turn and an AskUserQuestion call are the person's move too", async ($, on) => {
   const w = world(on)
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
@@ -409,6 +478,8 @@ test("an interrupted turn and an AskUserQuestion call are the person's move too"
   for (const surface of SURFACES) {
     const ui = await $.ui.mount({ plugin: PLUGIN, surface, ...BAND, props: { ...BAND.props, isWorking: false } })
     expect(await ui.find({ type: 'Text', text: /your turn · interrupted/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /→ Send a prompt to continue or redirect/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /why: the turn was interrupted with 2 steps unfinished/ })).toBeDefined()
     await ui.unmount()
   }
 })

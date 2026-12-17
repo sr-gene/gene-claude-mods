@@ -79,6 +79,8 @@ declare module 'claude-code' {
       pending: PendingTask[]
       /** What the last answer asks of the person, in a few words (a small model's summary); null when nothing, or while a turn runs. */
       ask: string | null
+      /** Why `ask` is needed (what is blocked until then), from the same summary or the waiting tool's choices; null when not known. */
+      askWhy: string | null
       /** The answer Claude gave when the Stop check sent it back to close open steps (once per job); null until then. */
       heldAnswer: string | null
       /** Whether the next main-loop turn continues the current job: started by a background job's notice, or by a prompt sent while the panel waited on jobs. */
