@@ -77,6 +77,8 @@ declare module 'claude-code' {
       endReason: EndReason | null
       /** Background work still running when the last turn ended (from the Stop hook); empty while a turn runs. */
       pending: PendingTask[]
+      /** Servers and watchers still up when the last turn ended: listed in the jobs box, never waited on. */
+      openServers: PendingTask[]
       /** What the last answer asks of the person, in a few words (a small model's summary); null when nothing, or while a turn runs. */
       ask: string | null
       /** Why `ask` is needed (what is blocked until then), from the same summary or the waiting tool's choices; null when not known. */

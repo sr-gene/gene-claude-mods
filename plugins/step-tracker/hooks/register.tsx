@@ -17,6 +17,7 @@ const agents = atom({ plugin: 'step-tracker', key: 'agents' } as const, [])
 const phase = atom({ plugin: 'step-tracker', key: 'phase' } as const, 'idle')
 const endReason = atom({ plugin: 'step-tracker', key: 'endReason' } as const, null as EndReason | null)
 const pending = atom({ plugin: 'step-tracker', key: 'pending' } as const, [] as PendingTask[])
+const openServers = atom({ plugin: 'step-tracker', key: 'openServers' } as const, [] as PendingTask[])
 const ask = atom({ plugin: 'step-tracker', key: 'ask' } as const, null as string | null)
 const askWhy = atom({ plugin: 'step-tracker', key: 'askWhy' } as const, null as string | null)
 const heldAnswer = atom({ plugin: 'step-tracker', key: 'heldAnswer' } as const, null as string | null)
@@ -303,8 +304,10 @@ async function tickJobs($: EngineInterface): Promise<void> {
   await update($, jobTails, () => tails)
   // A shell that turned out to be a server (it printed its address) is not waited on.
   if (servers.size > 0) {
-    const left = (await read($, pending)).filter(t => !servers.has(t.id))
+    const all = await read($, pending)
+    const left = all.filter(t => !servers.has(t.id))
     await update($, pending, () => left)
+    await update($, openServers, up => [...up.filter(t => !servers.has(t.id)), ...all.filter(t => servers.has(t.id))])
     if (left.length === 0) {
       await update($, phase, now => (now === 'background' ? 'yours' : now))
       await refreshStatus($)
@@ -330,6 +333,8 @@ const SERVER_COMMAND = new RegExp(
     String.raw`\b(cargo\s+watch|dotnet\s+watch|tsc\b[^;&|]*\s(-w|--watch)\b)`,
     String.raw`(^|\s)--watch(\s|$)`,
     String.raw`\b(dev|web|api|local|http|static)\s+server\b`,
+    // A script named server run directly: `python studio/server.py`, `node server.js`. Not `-m py_compile server.py`.
+    String.raw`(^|[\s;&|/\\])(python[\d.]*|py|node|bun|deno|tsx|ruby)(\.exe)?(\s+-(?!(m|c|e|check|-check|-test)\b)[\w-]+)*(\s+run)?\s+(["']?)([^\s;&|"']*[/\\])?server\.(py|[cm]?[jt]s|rb)\b`,
   ].join('|'),
   'i',
 )
@@ -349,17 +354,22 @@ function isServer(t: { command?: string; description?: string }): boolean {
   )
 }
 
-/** What the Stop hook lists as still running, in the mod's own shape. Watchers and servers are left out. */
+/** What the Stop hook lists as still running, in the mod's own shape, watchers left out: the jobs that will wake Claude,
+ * and the servers known by their command or description, which are listed but never waited on. */
 function pendingOf(
   tasks: ReadonlyArray<{ id: string; type: string; status: string; description: string; command?: string }> | undefined,
-): PendingTask[] {
-  return (tasks ?? [])
-    .filter(t => IN_FLIGHT.has(String(t.status)) && !WATCHERS.has(String(t.type)))
-    .filter(t => !(t.type === 'shell' && isServer(t)))
-    .map(t => ({ id: String(t.id), type: String(t.type), description: String(t.description ?? '').slice(0, 120) }))
+): { waited: PendingTask[]; servers: PendingTask[] } {
+  const waited: PendingTask[] = []
+  const servers: PendingTask[] = []
+  for (const t of tasks ?? []) {
+    if (!IN_FLIGHT.has(String(t.status)) || WATCHERS.has(String(t.type))) continue
+    const list = t.type === 'shell' && isServer(t) ? servers : waited
+    list.push({ id: String(t.id), type: String(t.type), description: String(t.description ?? '').slice(0, 120) })
+  }
+  return { waited, servers }
 }
 
-/** Leaves out the shells whose output so far shows a server that is up (its command did not give it away). */
+/** The tasks without the shells whose output so far shows a server that is up (its command did not give it away). */
 async function withoutServers($: EngineInterface, tasks: PendingTask[]): Promise<PendingTask[]> {
   const root = await read($, taskRoot)
   if (!root || !tasks.some(t => t.type === 'shell')) return tasks
@@ -551,6 +561,7 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
   const view = await read($, viewIndex)
   const reason = await read($, endReason)
   const tasks = await read($, pending)
+  const up = await read($, openServers)
   const stored = await read($, ask)
   const storedWhy = await read($, askWhy)
 
@@ -589,8 +600,9 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
   // (length or line breaks) or the row is wider than the body and gets truncated.
   const countText = shown.length > 0 ? `  ${done}/${shown.length} done` : ''
   const arrowsWidth = jobs.length > 0 ? ` ◀ ${pos}/${total} ▶`.length + 1 : 0
-  // The jobs box: beside the steps while the panel waits on jobs, under them when narrow.
-  const hasJobs = isBackground && !isPrevious && tasks.length > 0
+  // The jobs box: beside the steps once a turn has ended with jobs or servers still running, under them when narrow.
+  const waited = isBackground ? tasks : []
+  const hasJobs = (isBackground || now === 'yours') && !isPrevious && waited.length + up.length > 0
   const isSideBySide = hasJobs && columns >= SIDE_BY_SIDE_MIN
   const jobsWidth = isSideBySide ? Math.min(48, Math.floor(columns * 0.4)) : columns
   const stepsColumns = isSideBySide ? columns - jobsWidth - 1 : columns
@@ -722,9 +734,9 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
     <Box flexDirection="column" borderStyle="round" borderColor={JOBS_COLOR} paddingX={1} width={jobsWidth} flexShrink={0}>
       <Box>
         <Text bold color={JOBS_COLOR}>Background jobs</Text>
-        <Text dimColor>{`  ${tasks.length} running`}</Text>
+        <Text dimColor>{`  ${waited.length + up.length} running`}</Text>
       </Box>
-      {tasks.map(t => {
+      {waited.map(t => {
         const launch = launched.find(l => l.id === t.id || l.agentId === t.id)
         const since = launch && clock > 0 ? ` · ${elapsed(clock - launch.startedAt)}` : ''
         const agentId = launch?.agentId ?? (t.type === 'subagent' ? t.id : undefined)
@@ -744,6 +756,12 @@ async function drawTracker($: EngineInterface, { Box, Text, Button }: Table, col
           </Box>
         )
       })}
+      {up.map(t => (
+        <Box key={t.id} flexDirection="column">
+          <Text wrap="truncate-end" color={JOBS_COLOR}>● server{t.description ? `: ${t.description}` : ''}</Text>
+          <Text wrap="truncate-end" dimColor>{'   '}stays open, nothing to wait for</Text>
+        </Box>
+      ))}
     </Box>
   )
 
@@ -1197,13 +1215,15 @@ export const register: Register = on => {
   // wrote, so the phase is the same whichever lands last.
   on('classic.Stop', async ($, e, next) => {
     if (e.agent_id) return next(e)
-    let tasks = pendingOf(e.background_tasks)
+    const found = pendingOf(e.background_tasks)
+    let tasks = found.waited
     if (tasks.length > 0 && (await read($, taskRoot)) === null) {
       const root = await taskRootOf($, e.cwd, e.session_id).catch(() => null)
       await update($, taskRoot, () => root)
     }
     tasks = await withoutServers($, tasks)
     await update($, pending, () => tasks)
+    await update($, openServers, () => [...found.servers, ...found.waited.filter(t => !tasks.some(k => k.id === t.id))])
 
     // The stop check: Claude ending a turn with steps never marked completed is sent
     // back once per job to mark them (or leave open the ones that wait on the person).
@@ -1263,8 +1283,10 @@ export const register: Register = on => {
     const jobs = await read($, history)
     const now = await read($, phase)
     const hidden = await read($, isBandHidden)
+    const up = await read($, openServers)
     const isQuiet =
-      e.props.hasSurvey || hidden || (list.length === 0 && jobs.length === 0 && (now === 'idle' || now === 'yours'))
+      e.props.hasSurvey || hidden ||
+      (list.length === 0 && jobs.length === 0 && (now === 'idle' || (now === 'yours' && up.length === 0)))
     if (isQuiet) return next(e)
 
     return drawTracker($, $.ui.resolve(e), e.props.bodyColumns)

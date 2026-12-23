@@ -979,13 +979,41 @@ test('a server left running in the background is not a job: the turn is yours', 
   await done('v1b')
   expect(w.phase()).toBe('yours')
 
+  // A quiet script named server, whose description never says server.
+  await $.turn.start({ text: 'open the board', turnId: 'v1c' })
+  await stop([
+    { id: 'py1', type: 'shell', status: 'running', description: 'Start the updated review board', command: 'python studio/server.py' },
+    { id: 'py2', type: 'shell', status: 'running', description: 'Open the board', command: 'cd app && python -u "studio/server.py" > board.log 2>&1' },
+    { id: 'js1', type: 'shell', status: 'running', description: 'Open the page', command: 'node server.mjs' },
+  ])
+  await done('v1c')
+  expect(w.phase()).toBe('yours')
+  expect(w.state.pending).toEqual([])
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ plugin: PLUGIN, surface, ...BAND, props: { ...BAND.props, isCollapsed: false, isWorking: false, bodyColumns: 120 } })
+    expect(await ui.find({ type: 'Text', text: /· your turn/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /3 running/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /● server: Start the updated review board/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /waiting on jobs/ })).toBeUndefined()
+  }
+
+  // Work on a file named server ends by itself, so it is still a job.
+  await $.turn.start({ text: 'check the file', turnId: 'v1d' })
+  await stop([
+    { id: 'chk1', type: 'shell', status: 'running', description: 'Check the syntax', command: 'python -m py_compile studio/server.py' },
+    { id: 'chk2', type: 'shell', status: 'running', description: 'Test the board', command: 'python scripts/test_server.py' },
+  ])
+  await done('v1d')
+  expect(w.phase()).toBe('background')
+
   // Known by what it printed.
   await $.turn.start({ text: 'run the api', turnId: 'v2' })
   await stop([{ id: 'srv2', type: 'shell', status: 'running', description: 'Run it', command: 'node app.js' }])
   await done('v2')
   expect(w.phase()).toBe('yours')
+  expect(w.state.openServers).toEqual([{ id: 'srv2', type: 'shell', description: 'Run it' }])
 
-  // A real job beside a server is still waited on, and the box lists only the job.
+  // A real job beside a server is still waited on, and the box lists both.
   await $.turn.start({ text: 'render with the server up', turnId: 'v3' })
   await stop([
     { id: 'srv1', type: 'shell', status: 'running', description: 'Start dev server', command: 'npm run dev' },
@@ -994,6 +1022,13 @@ test('a server left running in the background is not a job: the turn is yours', 
   await done('v3')
   expect(w.phase()).toBe('background')
   expect(w.state.pending).toEqual([{ id: 'job1', type: 'shell', description: 'Render' }])
+  expect(w.state.openServers).toEqual([{ id: 'srv1', type: 'shell', description: 'Start dev server' }])
+
+  // A server that was stopped leaves the box.
+  await $.turn.start({ text: 'stop it', turnId: 'v4' })
+  await stop([])
+  await done('v4')
+  expect(w.state.openServers).toEqual([])
 })
 
 test("a background job's notice continues the job that launched it: the last step can be closed", async ($, on) => {
